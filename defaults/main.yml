@@ -39,6 +39,7 @@ dotfiles_files:
   - .tool-versions
   - .zsh_portable-env
   - bin/zsh-welcome
+  - .config/tmux/tmux.conf
 dotfiles_special_links:
   - dest: .zshenv
     src: .config/zsh/.zshenv
