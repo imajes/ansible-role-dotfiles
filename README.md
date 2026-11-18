@@ -1,11 +1,12 @@
 # Ansible Role: Dotfiles
 
-Deploy a reviewed portable-env revision using Git and symlinks. The checkout is
+Deploy a portable-env branch, tag or commit using Git and symlinks. The checkout is
 updated in place; this role does not purge home directories or replace whole
 Cargo, GnuPG, authentication, history, cache or plugin trees. No chezmoi dependency.
 
-Run the role as the account owner, with an explicit absolute home and full commit
-SHA. The caller supplies Git and Python 3.9+; shell/editor/tool preparation belongs
+Run the role as the account owner, with an explicit absolute home. The source
+defaults to `main`; a branch, tag or commit can be selected. The caller supplies
+Git and Python 3.9+; shell/editor/tool preparation belongs
 to the host baseline and its explicit preparation workflow.
 
 ```yaml
@@ -16,7 +17,7 @@ to the host baseline and its explicit preparation workflow.
   roles:
     - role: ansible-role-dotfiles
       dotfiles_home: /home/james
-      dotfiles_repo_version: REVIEWED_40_CHARACTER_COMMIT
+      dotfiles_repo_version: main
 ```
 
 ## Configuration
@@ -24,7 +25,7 @@ to the host baseline and its explicit preparation workflow.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `dotfiles_repo` | `https://github.com/imajes/portable-env.git` | Source repository. |
-| `dotfiles_repo_version` | empty, required | Full 40-character reviewed commit SHA; publish referenced submodule commits first. |
+| `dotfiles_repo_version` | `main` | Git branch, tag or commit; referenced submodule commits must be available. |
 | `dotfiles_home` | empty, required | Absolute existing account home. Run as this account. |
 | `dotfiles_repo_local_destination` | `{{ dotfiles_home }}/.dotfiles` | Persistent per-account source checkout. |
 | `dotfiles_state_directory` | `{{ dotfiles_home }}/.local/state/dotfiles` | Private backup and managed-link records, outside the source checkout. |

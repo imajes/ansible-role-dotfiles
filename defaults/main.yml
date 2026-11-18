@@ -1,7 +1,7 @@
 ---
 dotfiles_repo: https://github.com/imajes/portable-env.git
-# Select a reviewed, published commit; moving branch names are not a rollout pin.
-dotfiles_repo_version: ""
+# Use the default branch, or select a tag or commit for a fixed rollout.
+dotfiles_repo_version: "main"
 dotfiles_repo_accept_hostkey: false
 # Explicit per-account home; the caller runs this role as the account owner.
 dotfiles_home: ""
