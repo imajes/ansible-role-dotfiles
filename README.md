@@ -49,23 +49,20 @@ certify or remove that history. Unselected files are not installed into account 
 - Replaced managed files and old links move to private timestamp-independent unique
   backup directories. Existing permissions and external targets of old file links
   are preserved. Newly created parent directories use the account's private umask.
-- Edits to managed tracked checkout files are copied into private backups before
-  restoring the recorded version and updating Git. Configuration remains authoritative.
-- Staged changes, unmanaged tracked edits, locally selected submodule commits,
-  escaping parent links and file/directory conflicts fail before those edits are
-  overwritten. Resolve the reported path deliberately; do not force-reset the checkout.
+- Edits to managed checkout files are copied into private backups before restoring the recorded version. If the incoming revision tracks a previously untracked or ignored managed file, the role moves the local file into the same private backup before checkout.
+- A legacy account `~/.gnupg` link into `~/.dotfiles/.gnupg` is redirected to a verified private copy outside the checkout. The account keeps its signing state while Git can restore and update the source's tracked GnuPG files. Local edits to those source files are backed up. A real account GnuPG directory stays in place.
+- The requested Neovim pin overrides a manually selected `.config/nvim` commit. The previous commit is saved under `refs/dotfiles/recovery/neovim/<SHA>`, and unstaged managed edits go into the private checkout backup.
+- Staged changes, other unmanaged tracked edits, locally selected revisions in other submodules, and unresolved path conflicts stop for review before checkout.
 - Links previously installed by this role that leave the selection move into backup.
   Unselected real files and unrelated links are not removed.
 - Check mode plans link/backup changes without applying them. A missing checkout
   needs a normal fetch before its complete link plan can be inspected.
 
 `links.json` records only managed paths and the selected revision. Backups are under
-`backups/config-*/{checkout,replaced,retired}/`; they can contain private old config
+`backups/config-*/{checkout,untracked,replaced,retired}/`; they can contain private old config
 and remain on the account. They are not source-sync inputs or automatically deleted.
 
-The small `dotfiles_state` module implements backup/link handling. Ansible's Git
-module owns clone/fetch/checkout/submodule operations with `force: false`; no broad
-reset, clean, recursive deletion or directory-copy operation is used.
+Ansible's Git module clones missing checkouts. The `dotfiles_state` module fetches updates for existing checkouts, checks incoming paths, and switches them and their initialized submodules to the requested commits without a forced checkout. Untracked runtime files away from incoming tracked paths remain in place.
 
 ## Validation
 

@@ -2,10 +2,12 @@
 """Back up managed config and reconcile file links without purging account state."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -20,7 +22,7 @@ description:
 options:
   action:
     type: str
-    choices: [prepare, link]
+    choices: [prepare, update, link]
     required: true
   home:
     type: path
@@ -39,6 +41,12 @@ options:
     type: list
     elements: dict
     default: []
+  repo:
+    type: str
+    description: Source repository for an existing checkout update.
+  version:
+    type: str
+    description: Source branch, tag or commit for an existing checkout update.
 author: Homelab maintainers
 """
 
@@ -115,7 +123,10 @@ def entries(root, recursive=False):
     return records
 
 
-def repositories(root, boundary=None):
+NEOVIM = ".config/nvim"
+
+
+def repositories(root, boundary=None, *, allow_neovim_drift=False):
     boundary = boundary or root.resolve()
     if not root.resolve().is_relative_to(boundary):
         raise ValueError("Submodule worktree leaves the source checkout")
@@ -126,8 +137,9 @@ def repositories(root, boundary=None):
         child = root / name
         if not (child / ".git").exists():
             continue
-        if git(child, "rev-parse", "HEAD").decode().strip() != revision:
-            raise ValueError("Submodule has a locally selected revision: " + name)
+        if not (allow_neovim_drift and name == NEOVIM):
+            if git(child, "rev-parse", "HEAD").decode().strip() != revision:
+                raise ValueError("Submodule has a locally selected revision: " + name)
         for repo, prefix in repositories(child, boundary):
             yield repo, name + ("/" + prefix if prefix else "")
 
@@ -156,6 +168,62 @@ class Deployment:
         self.check = check
         self.backup = None
 
+    def gnupg_source(self):
+        live = self.home / ".gnupg"
+        boundary = self.checkout.resolve()
+        source = live.resolve()
+        override = os.environ.get("GNUPGHOME")
+        if override and Path(override) != live and Path(override).resolve().is_relative_to(boundary):
+            raise ValueError("GNUPGHOME points directly into the checkout; move it before updating")
+        if not source.is_relative_to(boundary):
+            return None
+        if not live.is_symlink() or source != boundary / ".gnupg" or not source.is_dir():
+            raise ValueError("Unexpected GnuPG home inside the checkout")
+        return source
+
+    def preserve_gnupg(self, source):
+        # Give the live home its own private copy before restoring Git's files.
+        # Replacing a symlink is atomic and does not leave GnuPG without a home.
+        def contents(directory):
+            manifest = {}
+            for path in directory.rglob("*"):
+                mode = path.lstat().st_mode
+                name = path.relative_to(directory)
+                if stat.S_ISSOCK(mode):
+                    continue
+                if stat.S_ISDIR(mode):
+                    manifest[name] = None
+                elif stat.S_ISREG(mode):
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for block in iter(lambda: stream.read(64 * 1024), b""):
+                            digest.update(block)
+                    manifest[name] = digest.digest()
+                else:
+                    raise ValueError("GnuPG home contains an unsupported special file")
+            return manifest
+
+        def sockets(directory, names):
+            return [name for name in names
+                    if stat.S_ISSOCK((Path(directory) / name).lstat().st_mode)]
+
+        live = self.home / ".gnupg"
+        try:
+            expected = contents(source)
+            self.state.mkdir(parents=True, mode=0o700, exist_ok=True)
+            private = Path(tempfile.mkdtemp(prefix="gnupg-", dir=self.state))
+            destination = private / "home"
+            shutil.copytree(source, destination, symlinks=True, ignore=sockets)
+            destination.chmod(0o700)
+            with tempfile.TemporaryDirectory(prefix=".dotfiles-gnupg-", dir=self.home) as temporary:
+                link = Path(temporary) / "live"
+                link.symlink_to(destination.resolve(), target_is_directory=True)
+                if contents(destination) != expected or contents(source) != expected or live.resolve() != source:
+                    raise ValueError("GnuPG state changed during the private copy; retry after it is idle")
+                os.replace(link, live)
+        except OSError as exc:
+            raise ValueError("Could not preserve the GnuPG home outside the checkout") from exc
+
     def backup_path(self, name):
         if self.backup is None:
             directory = self.state / "backups"
@@ -167,29 +235,39 @@ class Deployment:
         target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         return target
 
-    def prepare(self):
-        if not self.checkout.exists():
-            return {"changed": False}
+    def checkout_changes(self, *, allow_neovim_drift=False):
         if git(self.checkout, "rev-parse", "--show-toplevel").decode().strip() != str(self.checkout.resolve()):
             raise ValueError("Existing checkout path is not its own Git repository")
+        gnupg = self.gnupg_source()
         changes = []
-        # Plan every repository before changing any of them. Staged/unmanaged
-        # changes and locally selected submodule commits require human review.
-        for repo, prefix in repositories(self.checkout):
-            if git(repo, "diff", "--cached", "--name-only", "-z"):
+        # Plan every repository before changing any of them. Only updates to
+        # the Neovim pin may proceed from a locally selected submodule commit.
+        for repo, prefix in repositories(self.checkout, allow_neovim_drift=allow_neovim_drift):
+            if git(repo, "diff", "--cached", "--ignore-submodules=none", "--name-only", "-z"):
                 raise ValueError("Checkout contains staged changes; preserve/review them before deployment")
             tracked = entries(repo)
-            names = git(repo, "diff", "--name-only", "-z").decode().strip("\0").split("\0")
+            names = git(repo, "diff", "--ignore-submodules=all", "--name-only", "-z").decode().strip("\0").split("\0")
             for name in filter(None, names):
                 if tracked[name][0] == "160000":
                     continue
                 full = prefix + "/" + name if prefix else name
-                if not selected(full, self.roots):
+                if not prefix and full.startswith(".gnupg/"):
+                    relative(full)
+                elif selected(full, self.roots):
+                    public_path(full)
+                else:
                     raise ValueError("Unmanaged tracked edits require review before checkout update: " + full)
-                public_path(full)
                 if not (repo / name).parent.resolve().is_relative_to(self.checkout.resolve()):
                     raise ValueError("Edited configuration parent leaves the source checkout: " + full)
                 changes.append((repo, name, full))
+        return changes, gnupg
+
+    def prepare(self):
+        if not self.checkout.exists():
+            return {"changed": False}
+        return self.preserve_checkout(*self.checkout_changes())
+
+    def preserve_checkout(self, changes, gnupg):
         if not self.check:
             for repo, name, full in changes:
                 source = repo / name
@@ -197,9 +275,120 @@ class Deployment:
                     shutil.copy2(source, self.backup_path("checkout/" + full), follow_symlinks=False)
                 elif source.exists():
                     raise ValueError("Managed tracked path became a directory: " + full)
+            if gnupg is not None:
+                self.preserve_gnupg(gnupg)
             for repo, name, _ in changes:
-                git(repo, "restore", "--worktree", "--", name)
-        return self.result(bool(changes), edited_files=len(changes))
+                git(repo, "--literal-pathspecs", "restore", "--worktree", "--", name)
+        return self.result(bool(changes) or gnupg is not None, edited_files=len(changes),
+                           preserved_gnupg=gnupg is not None)
+
+    def update(self, repo, version):
+        if not repo or not version:
+            raise ValueError("Supply a repository and a branch, tag or commit")
+        changes, gnupg = self.checkout_changes(allow_neovim_drift=True)
+        neovim_before = self.divergent_neovim()
+        git(self.checkout, "check-ref-format", "--allow-onelevel", version)
+        before = git(self.checkout, "rev-parse", "HEAD").decode().strip()
+        if self.check:
+            prepared = self.preserve_checkout(changes, gnupg)
+            changed = prepared["changed"] or neovim_before is not None or self.missing_submodules()
+            if before == version:
+                return {**prepared, "changed": changed}
+            refs = git(self.checkout, "ls-remote", "--", repo, version, version + "^{}").decode()
+            remote = dict(line.split("\t", 1)[::-1] for line in refs.splitlines())
+            target = next((remote[name] for name in (version, "refs/heads/" + version,
+                          "refs/tags/" + version + "^{}", "refs/tags/" + version) if name in remote), version)
+            return {**prepared, "changed": changed or target != before}
+
+        # Fetch the new gitlink commits before any working tree moves.
+        git(self.checkout, "fetch", "--recurse-submodules=on-demand", "--no-tags", "--", repo, version)
+        target = git(self.checkout, "rev-parse", "FETCH_HEAD^{commit}").decode().strip()
+        local_files = self.incoming_collisions(self.checkout, target)
+        neovim_target = None
+        if neovim_before is not None:
+            entry = git(self.checkout, "ls-tree", target, "--", NEOVIM).decode().split()
+            if not entry or entry[0] != "160000":
+                raise ValueError("Requested revision has no Neovim submodule pin")
+            neovim_target = entry[2]
+        prepared = self.preserve_checkout(changes, gnupg)
+        for source, name in local_files:
+            source.rename(self.backup_path("untracked/" + name))
+        recovery_ref = None
+        if neovim_target and neovim_target != neovim_before:
+            child = self.checkout / NEOVIM
+            recovery_ref = "refs/dotfiles/recovery/neovim/" + neovim_before
+            git(child, "update-ref", recovery_ref, neovim_before)
+            git(child, "checkout", "--detach", "--no-overwrite-ignore", "--recurse-submodules", neovim_target)
+        if target != before:
+            git(self.checkout, "checkout", "--detach", "--no-overwrite-ignore", "--recurse-submodules", target)
+            git(self.checkout, "submodule", "sync", "--recursive")
+        # Recursive checkout updates initialized modules. Git initializes missing
+        # ones here, including after a first attempt that failed during cloning.
+        missing = self.missing_submodules()
+        if missing:
+            git(self.checkout, "submodule", "update", "--init", "--recursive", "--checkout")
+        status = git(self.checkout, "submodule", "status", "--recursive")
+        if any(not line.startswith(b" ") for line in status.splitlines()):
+            raise ValueError("Git did not check out every requested submodule revision")
+        result = self.result(prepared["changed"] or bool(local_files or recovery_ref)
+                             or target != before or missing,
+                             before=before, after=target, preserved_gnupg=prepared["preserved_gnupg"])
+        if recovery_ref:
+            result["neovim_recovery_ref"] = recovery_ref
+        return result
+
+    def divergent_neovim(self):
+        child = self.checkout / NEOVIM
+        entry = entries(self.checkout).get(NEOVIM)
+        if entry and entry[0] == "160000" and (child / ".git").exists():
+            revision = git(child, "rev-parse", "HEAD").decode().strip()
+            if revision != entry[1]:
+                return revision
+        return None
+
+    def missing_submodules(self):
+        status = git(self.checkout, "submodule", "status", "--recursive")
+        return any(line.startswith(b"-") for line in status.splitlines())
+
+    def incoming_collisions(self, repo, revision, prefix=""):
+        current = entries(repo)
+        result = []
+        for item in git(repo, "ls-tree", "-rz", revision).split(b"\0"):
+            if not item:
+                continue
+            metadata, name = item.decode().split("\t", 1)
+            mode, _, object_id = metadata.split()
+            name = relative(name)
+            path = repo / name
+            full = prefix + name
+            previous_mode = current.get(name, (None, None))[0]
+            if mode == "160000":
+                if previous_mode == mode and (path / ".git").exists():
+                    if path.resolve() != path:
+                        raise ValueError("Submodule worktree is a symbolic link: " + full)
+                    # An on-demand fetch may skip an old pin that was never in
+                    # the local clone. Fetch that exact object before switching.
+                    probe = subprocess.run(["git", "-C", str(path), "cat-file", "-e", object_id + "^{commit}"],
+                                           capture_output=True)
+                    if probe.returncode:
+                        git(path, "fetch", "--no-tags", "--no-recurse-submodules", "origin", object_id)
+                    result.extend(self.incoming_collisions(path, object_id, full + "/"))
+                elif os.path.lexists(path) and (path.is_symlink() or not path.is_dir() or any(path.iterdir())):
+                    raise ValueError("Existing files block incoming submodule: " + full)
+                continue
+            if previous_mode == "160000":
+                raise ValueError("Incoming file would replace a submodule: " + full)
+            if previous_mode is not None:
+                continue
+            for parent in reversed(tuple(path.parents)[:len(PurePosixPath(name).parts) - 1]):
+                if os.path.lexists(parent) and (parent.is_symlink() or not parent.is_dir()):
+                    raise ValueError("Existing path blocks incoming tracked files: " + prefix + str(parent.relative_to(repo)))
+            if os.path.lexists(path):
+                if not selected(full, self.roots) or (not path.is_symlink() and not path.is_file()):
+                    raise ValueError("Existing path blocks incoming tracked file: " + full)
+                public_path(full)
+                result.append((path, full))
+        return result
 
     def link(self):
         if not self.checkout.exists() and self.check:
@@ -273,19 +462,23 @@ def main():
     from ansible.module_utils.basic import AnsibleModule
 
     module = AnsibleModule(argument_spec={
-        "action": {"type": "str", "choices": ["prepare", "link"], "required": True},
+        "action": {"type": "str", "choices": ["prepare", "update", "link"], "required": True},
         "home": {"type": "path", "required": True},
         "checkout": {"type": "path", "required": True},
         "state": {"type": "path", "required": True},
         "files": {"type": "list", "elements": "str", "required": True},
         "special_links": {"type": "list", "elements": "dict", "default": []},
+        "repo": {"type": "str"},
+        "version": {"type": "str"},
     }, supports_check_mode=True)
     os.umask(0o077)
     params = dict(module.params)
     action = params.pop("action")
+    repo, version = params.pop("repo"), params.pop("version")
     try:
         deployment = Deployment(**params, check=module.check_mode)
-        module.exit_json(**getattr(deployment, action)())
+        result = deployment.update(repo, version) if action == "update" else getattr(deployment, action)()
+        module.exit_json(**result)
     except (ValueError, OSError, KeyError) as exc:
         module.fail_json(msg=str(exc))
 

@@ -7,15 +7,25 @@
       - dotfiles_repo_version | length > 0
       - dotfiles_files_to_purge | length == 0
     fail_msg: Supply an absolute account home and a Git branch, tag or commit. Home-directory purges are not supported.
-- name: Preserve edits to managed checkout files before updating
+- name: Check whether the account checkout already exists
+  ansible.builtin.stat:
+    path: "{{ dotfiles_repo_local_destination }}"
+  register: dotfiles_checkout_stat
+- name: Update the account checkout and pinned submodules safely
   dotfiles_state:
-    action: prepare
+    action: update
     home: "{{ dotfiles_home }}"
     checkout: "{{ dotfiles_repo_local_destination }}"
     state: "{{ dotfiles_state_directory }}"
     files: "{{ dotfiles_files }}"
     special_links: "{{ dotfiles_special_links }}"
-- name: Update the source checkout and pinned submodules in place
+    repo: "{{ dotfiles_repo }}"
+    version: "{{ dotfiles_repo_version }}"
+  environment: >-
+    {{ {'GIT_TERMINAL_PROMPT': '0', 'GIT_LFS_SKIP_SMUDGE': '1'}
+       | combine({'GIT_SSH_COMMAND': 'ssh -o StrictHostKeyChecking=no'} if dotfiles_repo_accept_hostkey else {}) }}
+  when: dotfiles_checkout_stat.stat.exists
+- name: Clone the source and pinned submodules for a new account checkout
   ansible.builtin.git:
     repo: "{{ dotfiles_repo }}"
     dest: "{{ dotfiles_repo_local_destination }}"
@@ -27,6 +37,7 @@
   environment:
     GIT_TERMINAL_PROMPT: "0"
     GIT_LFS_SKIP_SMUDGE: "1"
+  when: not dotfiles_checkout_stat.stat.exists
 - name: Link only reviewed tracked configuration and retain account state
   dotfiles_state:
     action: link
